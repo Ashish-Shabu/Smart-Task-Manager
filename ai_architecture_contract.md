@@ -1,36 +1,26 @@
 # AI Architecture Contract
 
-This document defines the architectural constraints that any AI agent — or human contributor — must respect when modifying the Smart Task Manager backend. It reflects the system as implemented, not as aspirational design.
+This document defines architectural constraints for any AI agent or human contributor modifying the Smart Task Manager. It reflects the system as implemented.
+
+**GitHub:** [Ashish-Shabu/Smart-Task-Manager](https://github.com/Ashish-Shabu/Smart-Task-Manager)
 
 ---
 
 ## System Architecture Overview
 
 ```
-HTTP Request
-    │
+Frontend (React/Vite :5173)
+    │  axios via src/services/api.js
+    │  baseURL: http://localhost:5000/api
     ▼
-routes/          ← HTTP binding only (Blueprint, request, jsonify)
-    │  schema.load()
-    ▼
-schemas/         ← Structural validation only (Marshmallow)
-    │  service call
-    ▼
-services/        ← ALL domain logic (business rules, state machine)
-    │  ORM access
-    ▼
-models/          ← Persistence only (SQLAlchemy ORM, Mapped[], Enums)
-    │
-    ▼
-Database (SQLite dev / PostgreSQL prod)
+routes/       ← HTTP binding only
+schemas/      ← Structural validation only
+services/     ← ALL domain logic (single source of truth)
+models/       ← Persistence only
+Database      ← SQLite (dev) / PostgreSQL (prod)
 ```
 
-Supporting concerns:
-- `extensions.py` — bare `db = SQLAlchemy()` instance (no app context)
-- `errors.py` — domain exception hierarchy + Flask error handlers
-- `logging_config.py` — structured log format, `get_logger()` helper
-- `config.py` — environment configuration classes, no app imports
-- `app/__init__.py` — app factory `create_app()`, wires all layers together
+Supporting: `extensions.py` · `errors.py` · `logging_config.py` · `config.py` · `app/__init__.py`
 
 ---
 
@@ -38,61 +28,58 @@ Supporting concerns:
 
 ### `models/` — Persistence Only
 
-**Owns:** Column definitions, relationships, enum types, `__repr__`.  
-**Does not own:** Business rules, validation logic, service calls, HTTP concerns.
-
+Owns: Column definitions, relationships, enum types, `__repr__`.  
 Files: `enums.py`, `project.py`, `task.py`
 
-Enums live here because they are the single source of truth for valid values. `TaskStatus` and `TaskPriority` are defined in `models/enums.py` and referenced everywhere else. Changing an enum value requires updating this file — and this file only — plus a DB migration.
+All columns must use `Mapped[T]` + `mapped_column()` (SQLAlchemy 2.0).  
+Enums are defined once in `enums.py` — the single source of valid values.
 
 ### `schemas/` — Structural Validation Only
 
-**Owns:** Marshmallow schema classes, field declarations, field-level validators.  
-**Does not own:** DB queries, state transition decisions, service orchestration.
-
+Owns: Marshmallow schema classes, field declarations, field-level validators.  
 Files: `schemas/project.py`, `schemas/task.py`, `validators/field_validators.py`
 
-Schemas validate that incoming data is structurally correct (right types, non-empty fields, enum membership, date format). They do not decide whether a transition is allowed — that requires knowing the current DB state, which schemas never have.
+Validates that incoming data is structurally correct. Never performs DB queries or transition decisions.
 
 ### `services/` — Domain Logic Only
 
-**Owns:** All business rules, state transition enforcement, cross-entity guards, DB reads/writes.  
-**Does not own:** HTTP concerns, JSON serialisation, schema instantiation.
-
+Owns: All business rules, state transitions, cross-entity guards, all DB reads/writes.  
 Files: `services/project_service.py`, `services/task_service.py`
 
-This is the only layer that enforces rules. The `ALLOWED_TRANSITIONS` dict in `task_service.py` is the authoritative state machine. No other file may implement transition logic.
+`ALLOWED_TRANSITIONS` in `task_service.py` is the authoritative state machine. No other file may implement transition logic.
 
 ### `routes/` — HTTP Binding Only
 
-**Owns:** Blueprint declarations, URL rules, HTTP status codes, `schema.load()` and `schema.dump()` calls.  
-**Does not own:** Any conditional business logic, DB access, state decisions.
-
+Owns: Blueprint declarations, URL rules, HTTP status codes, `schema.load()` and `schema.dump()`.  
 Files: `routes/project_routes.py`, `routes/task_routes.py`
 
-Every route function is a strict 3-line sequence: load → call service → dump. No `if` statements evaluating business conditions are permitted here.
+Every route is a 3-line sequence: `load → call service → dump`. No `if` statements evaluating business conditions.
+
+### `frontend/src/services/api.js` — HTTP Client Configuration Only
+
+Owns: Axios instance, `baseURL` definition.  
+Never contains: business logic, validation rules, state machine checks.
 
 ---
 
-## Explicit Prohibition Rules
+## Prohibition Rules
 
 | Location | Prohibited |
 |---|---|
-| `routes/` | Business logic, DB queries, direct model imports, transition checks |
+| `routes/` | Business logic, direct DB queries, model imports, transition checks |
 | `schemas/` | DB access, service calls, state transition decisions |
 | `models/` | Business rules, service imports, validation logic |
-| `validators/` | Schema instantiation, model access, service calls |
+| `frontend/` | Status transition enforcement, name validation, domain rule duplication |
 | `config.py` | Imports from `app/`, application logic |
-| Any module | Global mutable state, module-level Flask app instances |
+| Any module | Global mutable state, module-level `Flask()` instances |
 
 ---
 
 ## Enum Rules
 
-- `TaskStatus` and `TaskPriority` are defined once in `models/enums.py`.
-- All schema validators reference these enums by value (`member.value`).
-- `task_service.ALLOWED_TRANSITIONS` uses enum members as keys and values — never raw strings.
-- **Changing an enum member requires:** updating `enums.py`, updating `ALLOWED_TRANSITIONS` if a status changes, adding or updating DB migration, running full test suite.
+- Defined once in `models/enums.py` — never redefined elsewhere.
+- `task_service.ALLOWED_TRANSITIONS` uses enum members as keys/values — never raw strings.
+- Adding an enum value requires: updating `enums.py`, updating `ALLOWED_TRANSITIONS`, adding tests for all new transitions, generating a DB migration.
 
 ---
 
@@ -107,36 +94,41 @@ ALLOWED_TRANSITIONS: dict[TaskStatus, set[TaskStatus]] = {
 }
 ```
 
-`DONE` is a terminal state — it has no entry in `ALLOWED_TRANSITIONS`. Any transition out of `DONE` raises `InvalidTransitionError`.
-
-**No other file may replicate or approximate this logic.**
+`DONE` is terminal — absent from keys. Any exit from `DONE` raises `InvalidTransitionError`.  
+Same-status transitions are idempotent (early return, no error).
 
 ---
 
-## New Business Rules
+## New Business Rules Protocol
 
-When adding a new business rule:
-
-1. Add it to the appropriate service function (or a new one).
+1. Add to the appropriate service function (or create a new one).
 2. Raise a typed domain exception from `errors.py`.
-3. Register an error handler in `errors.py` if the exception type is new.
-4. Write at minimum one passing test and one failing test in `tests/`.
+3. Register an error handler if the exception type is new.
+4. Write at minimum: one passing test, one failing test.
 5. Do not touch routes or schemas unless the HTTP interface changes.
 
 ---
 
 ## Logging Constraints
 
-- Acquire loggers via `get_logger(__name__)` from `logging_config.py`.
-- Services log domain events at `INFO` level after successful mutations.
-- Unexpected errors are caught by the global handler in `errors.py` — do not log raw tracebacks in routes.
-- Do not use `print()` anywhere in the codebase.
+- `get_logger(__name__)` only — never `print()`.
+- Services log at `INFO` after successful mutations with relevant IDs.
+- Raw tracebacks are never logged in routes — the global handler in `errors.py` owns that.
 
 ---
 
-## App Factory Pattern
+## App Factory
 
-- `create_app(config_name)` in `app/__init__.py` is the only constructor for the Flask application.
-- No module-level `app = Flask(__name__)` instances are permitted.
-- Extensions are initialised via `ext.init_app(app)` — never constructed bound to an app directly.
-- Tests call `create_app("testing")` per session; the DB is isolated via session-scoped fixtures and per-function transaction rollback.
+- `create_app(config_name)` is the only Flask constructor.
+- No module-level `app = Flask(__name__)`.
+- Extensions initialised via `ext.init_app(app)` inside `create_app()`.
+- Tests call `create_app("testing")` with in-memory SQLite + transaction rollback isolation.
+
+---
+
+## Frontend Contract
+
+- All backend calls go through `src/services/api.js` — never raw `fetch` or direct `axios` calls in components.
+- `baseURL` is defined once in `api.js` — not duplicated in page components.
+- Backend error messages (`err.response.data.error`) are displayed as-is — pages do not rephrase them.
+- No business rule logic in frontend components — all validation is backend-enforced.

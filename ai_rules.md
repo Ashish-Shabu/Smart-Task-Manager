@@ -1,23 +1,25 @@
 # ai_rules.md — Invariants and Prohibitions
 
-This file enumerates hard invariants, forbidden patterns, and required patterns for the Smart Task Manager codebase. These are checkable rules, not guidelines.
+Hard invariants, forbidden patterns, and required patterns for the Smart Task Manager.
+
+**GitHub:** [Ashish-Shabu/Smart-Task-Manager](https://github.com/Ashish-Shabu/Smart-Task-Manager)
 
 ---
 
 ## Architectural Invariants
 
-These conditions must be true at all times:
-
-1. `create_app()` in `app/__init__.py` is the only entry point for constructing a Flask application. No module-level `Flask()` instance exists.
-2. `db = SQLAlchemy()` in `extensions.py` is the only SQLAlchemy instance. It is unbound until `db.init_app(app)` is called inside `create_app()`.
-3. All domain exceptions inherit from `DomainError` defined in `errors.py`.
-4. All error responses are JSON with keys `error` (string) and `code` (integer). No route returns a plain string error.
-5. `TaskStatus` and `TaskPriority` are the only source of valid values for task status and priority. Raw string comparisons against status/priority values are forbidden.
-6. `ALLOWED_TRANSITIONS` in `task_service.py` is the authoritative state machine. It is the only place where transition validity is determined.
-7. The `DONE` state has no outgoing transitions. This is enforced by the absence of a `TaskStatus.DONE` key in `ALLOWED_TRANSITIONS` and the explicit early check in `update_task_status`.
-8. Route functions contain no `if` statement that evaluates a business condition.
-9. Schema `load()` is called in routes before any service function is called. Service functions receive already-validated data.
-10. Tests call service functions directly. Route-level HTTP tests are not used to verify business rules.
+1. `create_app()` in `app/__init__.py` is the only Flask application constructor. No module-level `Flask()`.
+2. `db = SQLAlchemy()` in `extensions.py` is the only SQLAlchemy instance.
+3. All domain exceptions inherit from `DomainError` in `errors.py`.
+4. All error responses are JSON: `{"error": "...", "code": N}`. No plain string errors.
+5. `TaskStatus` and `TaskPriority` are the only source of valid values — no raw string comparisons.
+6. `ALLOWED_TRANSITIONS` in `task_service.py` is the authoritative state machine.
+7. `DONE` has no outgoing transitions — absent from `ALLOWED_TRANSITIONS` keys.
+8. Same-status updates are idempotent (early return, no error, no DB write).
+9. Route functions contain no `if` statement evaluating a business condition.
+10. `schema.load()` is called in routes before any service function.
+11. Tests call service functions directly — never via HTTP client for domain rule coverage.
+12. All API calls in the frontend go through `src/services/api.js` only.
 
 ---
 
@@ -27,20 +29,17 @@ These conditions must be true at all times:
 # FORBIDDEN: Business logic in a route
 @tasks_bp.patch("/<int:task_id>/status")
 def update_status(task_id):
-    if task.status == "DONE":      # ← forbidden
+    if task.status == "DONE":          # ← forbidden
         return jsonify({"error": "..."}), 409
 
 # FORBIDDEN: DB query in a route
-@projects_bp.get("/<int:project_id>")
-def get_project(project_id):
-    project = Project.query.get(project_id)  # ← forbidden
+project = Project.query.get(project_id)  # ← forbidden in routes
 
 # FORBIDDEN: Transition logic in a schema
-class TaskUpdateStatusSchema(ma.Schema):
-    @ma.validates("status")
-    def validate_transition(self, value):
-        if current_task.status == "DONE":  # ← forbidden (no DB access here)
-            raise ma.ValidationError(...)
+@ma.validates("status")
+def validate_transition(self, value):
+    if current_task.status == "DONE":  # ← forbidden (no DB access in schemas)
+        raise ma.ValidationError(...)
 
 # FORBIDDEN: Business rule in a model method
 class Task(db.Model):
@@ -48,15 +47,21 @@ class Task(db.Model):
         if self.status == TaskStatus.DONE:  # ← forbidden
             raise InvalidTransitionError(...)
 
-# FORBIDDEN: Raw string status comparison in services
-if task.status == "DONE":   # ← use TaskStatus.DONE
-if new_status == "TODO":    # ← use TaskStatus.TODO
+# FORBIDDEN: Raw string status comparison
+if task.status == "DONE":        # ← use TaskStatus.DONE
+if new_status == "TODO":         # ← use TaskStatus.TODO
 
 # FORBIDDEN: Module-level app instance
-app = Flask(__name__)       # ← only inside create_app()
+app = Flask(__name__)            # ← only inside create_app()
 
-# FORBIDDEN: Hardcoded DB URI in application code
-SQLALCHEMY_DATABASE_URI = "sqlite:///mydb.db"  # ← only in config.py
+# FORBIDDEN: Frontend business rule check
+if (currentStatus === "DONE") {  // ← forbidden; backend enforces this
+  alert("Cannot transition");
+}
+
+# FORBIDDEN: Direct axios call bypassing api.js
+import axios from "axios";
+axios.get("http://localhost:5000/api/projects")  // ← use the api instance
 ```
 
 ---
@@ -64,29 +69,38 @@ SQLALCHEMY_DATABASE_URI = "sqlite:///mydb.db"  # ← only in config.py
 ## Required Patterns
 
 ```python
-# REQUIRED: Acquire loggers via get_logger
+# REQUIRED: Logger acquisition
 from app.logging_config import get_logger
 logger = get_logger(__name__)
 
-# REQUIRED: Raise typed domain exceptions
+# REQUIRED: Typed domain exceptions
 raise ProjectNotFoundError(f"Project {project_id} not found.")
 
-# REQUIRED: Validate with Marshmallow before calling service
+# REQUIRED: Schema load before service call (in routes)
 data = schema.load(request.get_json(silent=True) or {})
 result = service_fn(data)
 
-# REQUIRED: Use Mapped[] annotations in all model columns (SQLAlchemy 2.0)
+# REQUIRED: SQLAlchemy 2.0 column annotations in all models
 id: Mapped[int] = mapped_column(primary_key=True)
 name: Mapped[str] = mapped_column(db.String(255), nullable=False)
 
-# REQUIRED: Use enum members, not string values, in service logic
+# REQUIRED: Enum members, not string values, in service logic
 if current_status == TaskStatus.DONE:
 if new_status not in ALLOWED_TRANSITIONS.get(current_status, set()):
 
-# REQUIRED: All new tests use the db fixture from conftest.py
+# REQUIRED: db fixture in all tests
 def test_something(db):
     project = create_project({"name": "Test"})
-    ...
+```
+
+```javascript
+// REQUIRED: All API calls via the configured instance
+import api from "../services/api";
+api.get("/projects").then(...)
+
+// REQUIRED: Surface backend error messages directly
+const message = err.response?.data?.error ?? "Request failed.";
+setError(message);
 ```
 
 ---
@@ -97,39 +111,36 @@ def test_something(db):
 |---|---|---|
 | `TODO` | `IN_PROGRESS` | ✅ |
 | `TODO` | `DONE` | ✅ |
-| `TODO` | `TODO` | ✅ (idempotent, no-op) |
+| `TODO` | `TODO` | ✅ idempotent no-op |
 | `IN_PROGRESS` | `DONE` | ✅ |
-| `IN_PROGRESS` | `IN_PROGRESS` | ✅ (idempotent, no-op) |
-| `IN_PROGRESS` | `TODO` | ❌ `InvalidTransitionError` |
-| `DONE` | any | ❌ `InvalidTransitionError` |
-
-Idempotent same-status updates return the unchanged task and do not raise an error. This is intentional — enforced by an early-return guard in `update_task_status`.
+| `IN_PROGRESS` | `IN_PROGRESS` | ✅ idempotent no-op |
+| `IN_PROGRESS` | `TODO` | ❌ `InvalidTransitionError` 409 |
+| `DONE` | any | ❌ `InvalidTransitionError` 409 |
 
 ---
 
-## DB Portability Requirements
+## DB Portability
 
-- `TestingConfig` uses `sqlite:///:memory:` — zero filesystem setup, fully isolated.
-- `DevelopmentConfig` uses `sqlite:///smart_task_manager.db` — persistent, no Postgres required locally.
-- `ProductionConfig` reads `DATABASE_URL` from the environment — must be a PostgreSQL URI.
-- `native_enum=False` on all `SAEnum` columns ensures columns work as `VARCHAR` with a `CHECK` constraint on SQLite and as a native `ENUM` type on PostgreSQL — the same migration works on both.
-- No raw SQL is written anywhere. All queries use SQLAlchemy ORM — DB-engine-independent.
+- `TestingConfig`: `sqlite:///:memory:` — zero filesystem setup.
+- `DevelopmentConfig`: `sqlite:///smart_task_manager.db` — delete file to reset.
+- `ProductionConfig`: reads `DATABASE_URL` from environment — must be PostgreSQL.
+- `native_enum=False` on all `SAEnum` columns — works as VARCHAR+CHECK on SQLite, native ENUM on PostgreSQL.
+- No raw SQL anywhere — ORM queries only.
 
 ---
 
 ## Error-Handling Consistency
 
-- Every domain exception that can be raised in a service has a corresponding `@app.errorhandler` in `errors.py`.
-- HTTP status codes are assigned at the error handler, not at the route.
-- Error responses always contain `{"error": "<message>", "code": <int>}`.
-- The catch-all `Exception` handler returns `500` and a generic message — never an internal stack trace.
+- Every service exception has a corresponding `@app.errorhandler` in `errors.py`.
+- HTTP codes are assigned at the error handler, not at the route.
+- Responses always: `{"error": "<message>", "code": <int>}`.
+- The catch-all `Exception` handler returns `500` with a generic message — no internal traceback.
 
 ---
 
 ## Logging Consistency
 
-- All loggers are named after their module: `get_logger(__name__)`.
-- Successful mutations are logged at `INFO` level in service functions.
-- Unexpected errors are not logged in routes — the global handler owns that.
-- Log messages identify relevant IDs: `"Task created [id=%s]"`.
-- `print()` is never used in application code.
+- Loggers named after module: `get_logger(__name__)`.
+- Successful mutations logged at `INFO` with IDs: `"Task created [id=%s]"`.
+- No logging in routes — global handler owns unexpected errors.
+- `print()` never used in application code.
